@@ -78,10 +78,25 @@ pub const Note = union(enum) {
     reopen: i64,
     /// A new window, and where Neovim put it.
     split: Split,
+    /// A new window has a fixed size ('winfixwidth' or 'winfixheight'), as
+    /// a sidebar or the quickfix list does; sent as it's adopted.
+    fixed: Fixed,
+    /// Neovim resized a window; it was put back, and wants its pane resized.
+    resize: Resize,
     /// The current window is now this float.
     float: i64,
     /// This float was just entered; sent before the redraw that shows it.
     entered: i64,
+    /// The file name a window shows, for its pane's label.
+    title: Title,
+    /// 'cmdheight': the rows each pane keeps for the command line.
+    cmdheight: u32,
+};
+
+pub const Title = struct {
+    win: i64,
+    /// Points into the message: valid until the next read.
+    name: []const u8,
 };
 
 /// Where a new window sits in Neovim's layout.
@@ -93,6 +108,25 @@ pub const Split = struct {
     before: bool,
     /// The window it was split from, or 0.
     from: i64,
+    /// A fixed-size window's size across the split, in cells; 0 for an
+    /// ordinary window, or until `fixed` says.
+    fixed_cells: u32 = 0,
+};
+
+/// A fixed-size window: it keeps its size, and opens at the edge of our
+/// panes like Neovim's :topleft.
+pub const Fixed = struct {
+    win: i64,
+    /// Columns beside, or rows above or below, statusline included.
+    cells: u32,
+};
+
+/// How much Neovim wanted a window to grow: columns and rows, negative to
+/// shrink.
+pub const Resize = struct {
+    win: i64,
+    cols: i32,
+    rows: i32,
 };
 
 /// A notification from the Lua, or null for any other.
@@ -103,19 +137,43 @@ pub fn parseNote(method: []const u8, params: *msgpack.Decoder) !?Note {
         .reopen
     else if (std.mem.eql(u8, method, "neorex_split"))
         .split
+    else if (std.mem.eql(u8, method, "neorex_fixed"))
+        .fixed
+    else if (std.mem.eql(u8, method, "neorex_resize"))
+        .resize
     else if (std.mem.eql(u8, method, "neorex_float"))
         .float
     else if (std.mem.eql(u8, method, "neorex_entered"))
         .entered
+    else if (std.mem.eql(u8, method, "neorex_title"))
+        .title
+    else if (std.mem.eql(u8, method, "neorex_cmdheight"))
+        .cmdheight
     else
         return null;
-    if (try rpc.expectArray(params) < if (tag == .split) @as(u32, 4) else 1) return error.BadMessage;
+    const want: u32 = switch (tag) {
+        .split => 4,
+        .resize => 3,
+        .title, .fixed => 2,
+        else => 1,
+    };
+    if (try rpc.expectArray(params) < want) return error.BadMessage;
+    // the one note that isn't about a window
+    if (tag == .cmdheight) return .{ .cmdheight = std.math.cast(u32, try rpc.expectInt(params)) orelse return error.BadMessage };
     const win = try rpc.expectHandle(params);
     return switch (tag) {
         .current => .{ .current = win },
         .reopen => .{ .reopen = win },
         .float => .{ .float = win },
         .entered => .{ .entered = win },
+        .title => .{ .title = .{ .win = win, .name = try rpc.expectStr(params) } },
+        .fixed => .{ .fixed = .{ .win = win, .cells = std.math.cast(u32, try rpc.expectInt(params)) orelse return error.BadMessage } },
+        .resize => .{ .resize = .{
+            .win = win,
+            .cols = std.math.cast(i32, try rpc.expectInt(params)) orelse return error.BadMessage,
+            .rows = std.math.cast(i32, try rpc.expectInt(params)) orelse return error.BadMessage,
+        } },
+        .cmdheight => unreachable,
         .split => .{ .split = .{
             .win = win,
             .side_by_side = try rpc.expectBool(params),
@@ -146,6 +204,8 @@ const Harness = struct {
     nvim: Nvim,
     grids: Grids = .{},
     notes: std.ArrayList(Note) = .empty,
+    /// Each window's last title, copied: a note's points into the read buffer.
+    titles: std.AutoArrayHashMapUnmanaged(i64, []u8) = .empty,
     setup_id: u32 = 0,
     chan_id: u32 = 0,
     wins: [2]i64 = .{ 0, 0 },
@@ -156,6 +216,8 @@ const Harness = struct {
     fn deinit(h: *Harness) void {
         h.grids.deinit(testing.allocator);
         h.notes.deinit(testing.allocator);
+        for (h.titles.values()) |t| testing.allocator.free(t);
+        h.titles.deinit(testing.allocator);
         h.nvim.deinit(testing.allocator);
     }
 
@@ -172,7 +234,13 @@ const Harness = struct {
                     var params = n.params;
                     if (std.mem.eql(u8, n.method, "redraw")) {
                         _ = try h.grids.applyRedraw(gpa, &params);
-                    } else if (try parseNote(n.method, &params)) |note| try h.notes.append(gpa, note);
+                    } else if (try parseNote(n.method, &params)) |note| switch (note) {
+                        .title => |t| {
+                            const name = try gpa.dupe(u8, t.name);
+                            if (try h.titles.fetchPut(gpa, t.win, name)) |old| gpa.free(old.value);
+                        },
+                        else => try h.notes.append(gpa, note),
+                    };
                 },
                 .response => |r| {
                     if (r.err) |e| {
@@ -346,6 +414,246 @@ fn gridHeight(h: *const Harness, win: i64) u32 {
     return g.height;
 }
 
+fn gridWidth(h: *const Harness, win: i64) u32 {
+    const g = h.grids.get(h.grids.gridOf(win) orelse return 0) orelse return 0;
+    return g.width;
+}
+
+/// Runs Lua `code` in Neovim, then waits until a note sent `ms` later arrives:
+/// by then anything the Lua scheduled has run and been drawn.
+fn luaThenSettle(h: *Harness, comptime code: []const u8, comptime ms: []const u8) !void {
+    try h.input(":lua " ++ code ++ "<CR>");
+    // 'cmdheight' notes are the harness's to read; 99 marks this one
+    try h.input(":lua vim.defer_fn(function() vim.rpcnotify(0, 'neorex_cmdheight', 99) end, " ++ ms ++ ")<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return lastCmdheight(x) == 99;
+        }
+    }.f));
+    h.notes.clearRetainingCapacity();
+}
+
+test "a window Neovim resizes itself snaps back to its pane's size" {
+    var buf: [1024]u8 = undefined;
+    var h: Harness = .{ .nvim = Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    } };
+    defer h.deinit();
+    try h.nvim.uiAttach(40, 10, .{ .ext_multigrid = true });
+    h.chan_id = try askChannel(&h.nvim);
+    try h.nvim.flush();
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return x.wins[0] != 0 and x.kind(x.wins[0]) == .external;
+        }
+    }.f));
+    const win = h.wins[0];
+    const cols = gridWidth(&h, win);
+    const rows = gridHeight(&h, win);
+    try testing.expect(cols > 20 and rows > 3);
+
+    // as a plugin widening or shrinking its window would
+    try luaThenSettle(&h, "vim.api.nvim_win_set_width(0, 20)", "200");
+    try testing.expectEqual(cols, gridWidth(&h, win));
+    try luaThenSettle(&h, "vim.api.nvim_win_set_height(0, 3)", "200");
+    try testing.expectEqual(rows, gridHeight(&h, win));
+    // as :vertical resize does
+    try luaThenSettle(&h, "vim.cmd('vertical resize 30')", "200");
+    try testing.expectEqual(cols, gridWidth(&h, win));
+}
+
+fn resizeOf(h: *const Harness, win: i64) ?Resize {
+    for (h.notes.items) |n| if (n == .resize and n.resize.win == win) return n.resize;
+    return null;
+}
+
+test "a window Neovim resizes asks for its pane to be resized" {
+    var buf: [1024]u8 = undefined;
+    var h: Harness = .{ .nvim = Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    } };
+    defer h.deinit();
+    try h.nvim.uiAttach(40, 10, .{ .ext_multigrid = true });
+    h.chan_id = try askChannel(&h.nvim);
+    try h.nvim.flush();
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return x.wins[0] != 0 and x.kind(x.wins[0]) == .external;
+        }
+    }.f));
+    const win = h.wins[0];
+    const cols: i32 = @intCast(gridWidth(&h, win));
+    const rows: i32 = @intCast(gridHeight(&h, win));
+
+    // narrower, as :vertical resize does: the pane is asked to shrink by the
+    // difference, and the window snaps back meanwhile
+    h.notes.clearRetainingCapacity();
+    try h.input(":vertical resize 30<CR>");
+    h.want = win;
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return resizeOf(x, x.want) != null;
+        }
+    }.f));
+    try testing.expectEqual(Resize{ .win = win, .cols = 30 - cols, .rows = 0 }, resizeOf(&h, win).?);
+    try testing.expectEqual(@as(u32, @intCast(cols)), gridWidth(&h, win));
+
+    // shorter, as a plugin setting its height would
+    h.notes.clearRetainingCapacity();
+    try h.input(":lua vim.api.nvim_win_set_height(0, 3)<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return resizeOf(x, x.want) != null;
+        }
+    }.f));
+    // the grid has the statusline too; the text had a row less
+    try testing.expectEqual(Resize{ .win = win, .cols = 0, .rows = 3 - (rows - 1) }, resizeOf(&h, win).?);
+
+    // our own resize, and <C-w>_ / <C-w>| (Rex zooms instead), ask for nothing
+    try luaThenSettle(&h, "", "200");
+    try h.input(":lua neorex.size(vim.api.nvim_get_current_win(), 20, 5)<CR>");
+    try h.input("<C-w>_<C-w>|");
+    try h.input(":lua vim.defer_fn(function() vim.rpcnotify(0, 'neorex_cmdheight', 99) end, 200)<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return lastCmdheight(x) == 99;
+        }
+    }.f));
+    try testing.expectEqual(@as(?Resize, null), resizeOf(&h, win));
+    try testing.expectEqual(@as(u32, 20), gridWidth(&h, win));
+}
+
+fn fixedOf(h: *const Harness, win: i64) ?u32 {
+    for (h.notes.items) |n| if (n == .fixed and n.fixed.win == win) return n.fixed.cells;
+    return null;
+}
+
+fn newOrdinary(x: *Harness) bool {
+    const cur = x.lastCurrent();
+    return cur != 0 and x.kind(cur) == .ordinary;
+}
+
+fn wantExternal(x: *Harness) bool {
+    return x.kind(x.want) == .external;
+}
+
+/// Opens a window with `cmd`, adopts it, and returns it and what it
+/// reported as its fixed size. The note comes before the redraw that shows it
+/// external, so once it's external there's none to wait for.
+fn openAdopted(h: *Harness, cmd: []const u8) !struct { i64, ?u32 } {
+    h.notes.clearRetainingCapacity();
+    try h.input(cmd);
+    try testing.expect(try h.until(newOrdinary));
+    const win = h.lastCurrent();
+    try adopt(&h.nvim, win, 20, 9);
+    try h.nvim.flush();
+    h.want = win;
+    try testing.expect(try h.until(wantExternal));
+    return .{ win, fixedOf(h, win) };
+}
+
+fn closeAndWait(h: *Harness, win: i64) !void {
+    try close(&h.nvim, win);
+    try h.nvim.flush();
+    h.gone = win;
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return x.kind(x.gone) == null;
+        }
+    }.f));
+}
+
+test "fixed-size windows report their size" {
+    var buf: [1024]u8 = undefined;
+    var h: Harness = .{ .nvim = Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    } };
+    defer h.deinit();
+    try h.nvim.uiAttach(40, 10, .{ .ext_multigrid = true });
+    h.chan_id = try askChannel(&h.nvim);
+    try h.nvim.flush();
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return x.wins[0] != 0 and x.kind(x.wins[0]) == .external;
+        }
+    }.f));
+
+    // a plain :vsplit isn't fixed
+    const plain = try openAdopted(&h, ":vsplit<CR>");
+    try testing.expectEqual(@as(?u32, null), plain[1]);
+    try closeAndWait(&h, plain[0]);
+
+    // nor is a sized split that isn't fixed
+    const sized = try openAdopted(&h, ":vertical 10split<CR>");
+    try testing.expectEqual(@as(?u32, null), sized[1]);
+    try closeAndWait(&h, sized[0]);
+
+    // like nvim-tree: at the left, 10 columns, fixed
+    const tree = try openAdopted(&h, ":topleft vsplit | vertical resize 10 | setlocal winfixwidth<CR>");
+    try testing.expectEqual(@as(?u32, 10), tree[1]);
+    try testing.expect(h.splitNote(tree[0]).?.split.before);
+    try closeAndWait(&h, tree[0]);
+
+    // like the quickfix list: below, 3 rows and Neovim's default statusline
+    const panel = try openAdopted(&h, ":botright 3split | setlocal winfixheight<CR>");
+    try testing.expectEqual(@as(?u32, 4), panel[1]);
+    try testing.expect(!h.splitNote(panel[0]).?.split.side_by_side);
+}
+
+fn titleIs(h: *const Harness, win: i64, want: []const u8) bool {
+    return if (h.titles.get(win)) |t| std.mem.eql(u8, t, want) else false;
+}
+
+test "each window's title is its file name" {
+    var buf: [1024]u8 = undefined;
+    var h: Harness = .{ .nvim = Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    } };
+    defer h.deinit();
+    try h.nvim.uiAttach(40, 10, .{ .ext_multigrid = true });
+    h.chan_id = try askChannel(&h.nvim);
+    try h.nvim.flush();
+
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return x.wins[0] != 0 and titleIs(x, x.wins[0], "[No Name]");
+        }
+    }.f));
+    const first, const anchor = h.wins;
+    // a new buffer in the same window
+    try h.input(":edit /tmp/neorex-dir/some file.txt<CR>");
+    h.want = first;
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return titleIs(x, x.want, "some file.txt");
+        }
+    }.f));
+    // a split onto another file: its own title, the first keeps its own
+    h.notes.clearRetainingCapacity();
+    try h.input(":split other.zig<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            const cur = x.lastCurrent();
+            return cur != 0 and cur != x.want and titleIs(x, cur, "other.zig");
+        }
+    }.f));
+    try testing.expect(titleIs(&h, first, "some file.txt"));
+    // a directory goes by its own name
+    try h.input(":file /tmp/neorex-dir/<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return titleIs(x, x.lastCurrent(), "neorex-dir");
+        }
+    }.f));
+    try testing.expect(titleIs(&h, first, "some file.txt"));
+    // the anchor is never named
+    try testing.expect(h.titles.get(anchor) == null);
+}
+
 test "each window shows a statusline inside its pane" {
     var buf: [1024]u8 = undefined;
     var h: Harness = .{ .nvim = Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, &buf) catch |err| switch (err) {
@@ -372,6 +680,21 @@ test "each window shows a statusline inside its pane" {
         }
     }.f));
 
+    // a buffer new to the window starts with an empty local statusline:
+    // it's given back
+    try h.input(":set statusline=GLOBAL\\ %f<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return rowStarts(x, x.wins[0], 8, "GLOBAL ");
+        }
+    }.f));
+    try h.input(":edit one | edit two | put! =&l:statusline<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return rowStarts(x, x.wins[0], 0, "GLOBAL %f") and rowStarts(x, x.wins[0], 8, "GLOBAL two");
+        }
+    }.f));
+
     // no statusline: the text gets the row back
     try h.input(":set laststatus=0<CR>");
     try testing.expect(try h.until(struct {
@@ -385,6 +708,48 @@ test "each window shows a statusline inside its pane" {
     try testing.expect(try h.until(struct {
         fn f(x: *Harness) bool {
             return gridHeight(x, x.wins[0]) == 9 and rowStarts(x, x.wins[0], 8, "MINE");
+        }
+    }.f));
+}
+
+fn lastCmdheight(h: *const Harness) ?u32 {
+    var i = h.notes.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (h.notes.items[i] == .cmdheight) return h.notes.items[i].cmdheight;
+    }
+    return null;
+}
+
+test "'cmdheight' is reported at setup and when it changes" {
+    var buf: [1024]u8 = undefined;
+    var h: Harness = .{ .nvim = Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    } };
+    defer h.deinit();
+    try h.nvim.uiAttach(40, 10, .{ .ext_multigrid = true });
+    h.chan_id = try askChannel(&h.nvim);
+    try h.nvim.flush();
+
+    // the default, sent during setup
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return x.wins[0] != 0 and lastCmdheight(x) == 1;
+        }
+    }.f));
+
+    try h.input(":set cmdheight=0<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return lastCmdheight(x) == 0;
+        }
+    }.f));
+
+    try h.input(":set cmdheight=2<CR>");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return lastCmdheight(x) == 2;
         }
     }.f));
 }

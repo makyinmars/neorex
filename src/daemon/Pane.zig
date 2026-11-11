@@ -4,7 +4,7 @@
 const std = @import("std");
 const ids = @import("../rex/ids.zig");
 const Surface = @import("Surface.zig");
-const Loop = @import("Loop.zig");
+const Loop = @import("loop.zig").Loop;
 const FloatGroups = @import("../screen/FloatGroups.zig");
 
 const Pane = @This();
@@ -24,6 +24,13 @@ rect: ?[4]f64 = null,
 /// A new split's terminal starts at Rex's default size: keep the guessed window size until the app's first resize.
 awaiting_layout: bool = false,
 last_asked_win_size: struct { grid: u32 = 0, cols: u32 = 0, rows: u32 = 0 } = .{},
+/// What it's named: its window's file name; owned.
+label: ?[]u8 = null,
+/// Its Rex block has `label` as its label.
+labeled: bool = false,
+/// Its terminal has `label` as its title. A pane run from a shell shows the
+/// running program's title in its header, not the block's label.
+titled: bool = false,
 
 /// Never 0: Neovim's API reads 0 as the current window.
 pub const NeovimWindowHandle = i64;
@@ -132,6 +139,7 @@ pub fn deinit(self: *Pane, gpa: std.mem.Allocator, io: std.Io) void {
     if (self.terminal_surface) |surface| {
         surface.destroy(gpa, io, self.closing != .rex_pane_closed);
     }
+    if (self.label) |l| gpa.free(l);
     self.* = undefined;
 }
 
@@ -140,6 +148,15 @@ pub fn registerWith(self: *Pane, loop: *Loop) !void {
     const surface = self.terminal_surface.?;
     try loop.addRead(surface.helper_socket.socket.handle, self.token(.helper_socket));
     try loop.addRead(surface.terminal.fd, self.token(.terminal));
+}
+
+/// Takes the helper and terminal fds back from the loop: the reverse of
+/// registerWith. Call before deinit closes them. A remove that fails means
+/// that fd was never added (registerWith failed partway), so it's ignored.
+pub fn unregisterFrom(self: *const Pane, loop: *const Loop) void {
+    const surface = self.terminal_surface orelse return;
+    loop.remove(surface.helper_socket.socket.handle) catch {};
+    loop.remove(surface.terminal.fd) catch {};
 }
 
 const testing = std.testing;
